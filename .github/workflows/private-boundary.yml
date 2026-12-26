@@ -13,21 +13,62 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - name: Check out trusted scanner
+      - name: Check out the trusted base only
+        id: trusted
         uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
         with:
+          ref: ${{ github.sha }}
           path: trusted
           persist-credentials: false
-      - name: Check out candidate files without credentials
-        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
-        with:
-          repository: ${{ github.event.pull_request.head.repo.full_name }}
-          ref: ${{ github.event.pull_request.head.sha }}
-          path: candidate
-          persist-credentials: false
-      - name: Scan candidate with trusted rules
+
+      - name: Bind a data-only archive to the current public PR and main
+        id: stage
         env:
+          CHECKED_OUT: ${{ steps.trusted.outputs.commit }}
+        run: |
+          set -euo pipefail
+          umask 077
+          file="$RUNNER_TEMP/boundary-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          binding=$(/usr/bin/env -i /usr/bin/python3 -IBS trusted/scripts/verify_private_boundary.py \
+            prepare "$file" "$GITHUB_EVENT_PATH" "$GITHUB_EVENT_NAME" "$GITHUB_REPOSITORY" \
+            "$GITHUB_REPOSITORY_ID" "$GITHUB_SHA" "$GITHUB_WORKFLOW_SHA" "$CHECKED_OUT" \
+            "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT")
+          [[ "$binding" =~ ^[a-f0-9]{64}$ ]]
+          printf 'binding=%s\n' "$binding" >> "$GITHUB_OUTPUT"
+
+      - name: Run the trusted scanner offline with read-only inputs
+        id: inspect
+        env:
+          BINDING: ${{ steps.stage.outputs.binding }}
           PUBLIC_BOUNDARY_PRIVATE_TERMS: ${{ secrets.PUBLIC_BOUNDARY_PRIVATE_TERMS }}
         run: |
-          test -n "$PUBLIC_BOUNDARY_PRIVATE_TERMS"
-          python3 trusted/scripts/check_public_boundary.py --all-files candidate
+          set +x
+          set -euo pipefail
+          rules="$PUBLIC_BOUNDARY_PRIVATE_TERMS"
+          unset PUBLIC_BOUNDARY_PRIVATE_TERMS
+          file="$RUNNER_TEMP/boundary-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          verdict=$(printf '%s' "$rules" | /usr/bin/env -i /usr/bin/bwrap \
+            --unshare-all --clearenv --die-with-parent --new-session --cap-drop ALL \
+            --ro-bind /usr /usr --symlink usr/lib /lib --symlink usr/lib64 /lib64 \
+            --dir /guard --ro-bind "$PWD/trusted/scripts/check_public_boundary.py" /guard/check_public_boundary.py \
+            --ro-bind "$PWD/trusted/scripts/verify_private_boundary.py" /guard/verify_private_boundary.py \
+            --ro-bind "$file" /snapshot --chdir / --remount-ro / \
+            /usr/bin/python3 -IBS /guard/verify_private_boundary.py scan /snapshot "$BINDING")
+          unset rules
+          [[ "$verdict" =~ ^clean-[a-f0-9]{64}$ ]]
+          printf 'verdict=%s\n' "$verdict" >> "$GITHUB_OUTPUT"
+
+      - name: Recheck the exact PR and base before success
+        env:
+          CHECKED_OUT: ${{ steps.trusted.outputs.commit }}
+          BINDING: ${{ steps.stage.outputs.binding }}
+          OUTCOME: ${{ steps.inspect.outcome }}
+          VERDICT: ${{ steps.inspect.outputs.verdict }}
+        run: |
+          set -euo pipefail
+          test "$OUTCOME" = success
+          file="$RUNNER_TEMP/boundary-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          /usr/bin/env -i /usr/bin/python3 -IBS trusted/scripts/verify_private_boundary.py \
+            finish "$file" "$BINDING" "$VERDICT" "$OUTCOME" "$GITHUB_EVENT_PATH" "$GITHUB_EVENT_NAME" \
+            "$GITHUB_REPOSITORY" "$GITHUB_REPOSITORY_ID" "$GITHUB_SHA" "$GITHUB_WORKFLOW_SHA" \
+            "$CHECKED_OUT" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT"
