@@ -1,9 +1,11 @@
+import copy
 import io
 import importlib.util
 import json
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 
 ROOT = Path(__file__).parents[1]
@@ -65,6 +67,54 @@ class CommunityValidationTests(unittest.TestCase):
         self.assertEqual(exit_code, 0)
         self.assertEqual(payload["recordedAt"], "2026-07-15T13:05:00Z")
         self.assertTrue(stdout.getvalue().startswith("{\n"))
+
+    def test_harness_rejects_incomplete_or_malformed_provider_receipts(self):
+        request = json.loads(HARNESS.REQUEST_EXAMPLE.read_text(encoding="utf-8"))
+        recorded_at = "2026-07-15T13:10:00Z"
+        provider = HARNESS.run_local_evidence_job
+        kwargs = {"clock": lambda: recorded_at, "monotonic": lambda: 100.0}
+        passing = provider(request, **kwargs)
+        mismatched = copy.deepcopy(request)
+        mismatched["jobResult"]["provenance"]["manifestId"] = "example:community-mismatch"
+        finding = provider(mismatched, **kwargs)
+
+        def transient_failure(_candidate):
+            raise HARNESS.TransientProviderError("synthetic detail must not be returned")
+
+        failed = provider(request, verifier=transient_failure, max_attempts=2, **kwargs)
+
+        def checks(receipt):
+            return receipt["result"]["data"]["checks"]
+
+        cases = {
+            "missing-checks": lambda r: r["result"]["data"].pop("checks"),
+            "empty-checks": lambda r: checks(r).clear(),
+            "incomplete-checks": lambda r: checks(r).pop(),
+            "duplicate-checks": lambda r: checks(r).__setitem__(3, copy.deepcopy(checks(r)[0])),
+            "wrong-check-id": lambda r: checks(r)[3].update(checkId="unexpected"),
+            "wrong-check-status": lambda r: checks(r)[3].update(status="fail"),
+            "malformed-check": lambda r: checks(r).__setitem__(3, None),
+            "schema-version": lambda r: r.update(schemaVersion="2.0"),
+            "wrong-manifest": lambda r: r["provenance"].update(manifestId="example:unrelated"),
+            "missing-source-id": lambda r: r["provenance"]["sourceIds"].pop(),
+        }
+        for receipt_name, index in (("passing", 0), ("finding", 1)):
+            for name, mutate in cases.items():
+                with self.subTest(receipt=receipt_name, mutation=name):
+                    receipts = copy.deepcopy([passing, finding, failed])
+                    mutate(receipts[index])
+                    with patch.object(HARNESS, "run_local_evidence_job", side_effect=receipts):
+                        stdout = io.StringIO()
+                        exit_code = main(
+                            ["--validation-id", "example:community-validation:005", "--revision", "4caed42"],
+                            stdout=stdout,
+                            clock=lambda: recorded_at,
+                        )
+                    result = json.loads(stdout.getvalue())
+                    self.assertEqual(exit_code, 1)
+                    self.assertEqual(result["status"], "failed")
+                    self.assertTrue(result["errors"])
+                    self.assertNotIn("example:unrelated", stdout.getvalue())
 
     def test_fixture_read_failure_is_sanitized(self):
         with tempfile.TemporaryDirectory() as directory:

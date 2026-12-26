@@ -20,6 +20,7 @@ from agentic_commerce.acp_evidence import (  # noqa: E402
     TransientProviderError,
     receipt_exit_code,
     run_local_evidence_job,
+    validate_agent_job_result,
 )
 
 _VALIDATION_ID = re.compile(r"^[a-z0-9][a-z0-9._:-]{2,127}$")
@@ -27,6 +28,12 @@ _REVISION = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 _DATE_TIME = re.compile(
     r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$"
 )
+_EVIDENCE_CHECK_IDS = {
+    "source-manifest-contract",
+    "agent-job-result-contract",
+    "provenance-linkage",
+    "public-source-policy",
+}
 REQUEST_EXAMPLE = (
     ROOT / "examples" / "virtuals-acp-evidence" / "request-v1.example.json"
 )
@@ -58,6 +65,42 @@ def _validate_inputs(validation_id: str, revision: str, recorded_at: str) -> Non
     datetime.fromisoformat(recorded_at.replace("Z", "+00:00"))
 
 
+def _matches_evidence_checks(data: dict[str, Any], *, linkage_status: str) -> bool:
+    """Require complete, unique evidence checks for the controlled fixture."""
+    checks = data.get("checks")
+    if not isinstance(checks, list) or len(checks) != len(_EVIDENCE_CHECK_IDS):
+        return False
+    observed: set[str] = set()
+    for check in checks:
+        if not isinstance(check, dict):
+            return False
+        check_id = check.get("checkId")
+        if (
+            not isinstance(check_id, str)
+            or check_id not in _EVIDENCE_CHECK_IDS
+            or check_id in observed
+        ):
+            return False
+        expected = linkage_status if check_id == "provenance-linkage" else "pass"
+        if check.get("status") != expected:
+            return False
+        observed.add(check_id)
+    return observed == _EVIDENCE_CHECK_IDS
+
+
+def _matches_fixture_provenance(receipt: dict[str, Any], request: dict[str, Any]) -> bool:
+    """Check the existing receipt contract and its binding to this fixture."""
+    if validate_agent_job_result(receipt):
+        return False
+    manifest = request["sourceManifest"]
+    provenance = receipt["provenance"]
+    return (
+        provenance["manifestId"] == manifest["manifestId"]
+        and set(provenance.get("sourceIds", []))
+        == {source["sourceId"] for source in manifest["sources"]}
+    )
+
+
 def build_validation_result(
     validation_id: str,
     revision: str,
@@ -86,7 +129,8 @@ def build_validation_result(
             receipt_exit_code(passing) == 0
             and passing.get("status") == "succeeded"
             and passing_data.get("verdict") == "pass"
-            and all(item.get("status") == "pass" for item in passing_data.get("checks", []))
+            and _matches_evidence_checks(passing_data, linkage_status="pass")
+            and _matches_fixture_provenance(passing, request)
         )
         checks.append(
             _check(
@@ -109,11 +153,8 @@ def build_validation_result(
             receipt_exit_code(finding) == 2
             and finding.get("status") == "succeeded"
             and finding_data.get("verdict") == "fail"
-            and any(
-                item.get("checkId") == "provenance-linkage"
-                and item.get("status") == "fail"
-                for item in finding_data.get("checks", [])
-            )
+            and _matches_evidence_checks(finding_data, linkage_status="fail")
+            and _matches_fixture_provenance(finding, mismatched)
         )
         checks.append(
             _check(
